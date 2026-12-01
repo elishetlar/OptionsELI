@@ -14,6 +14,17 @@ LIQUID_UNIVERSE = [
     "WMT", "COST", "HD", "DIS", "NKE", "BA", "CAT", "GE", "GLD", "TLT",
 ]
 
+SECTOR_ETF_BY_SYMBOL = {
+    **{symbol: "XLK" for symbol in ("AAPL", "NVDA", "MSFT", "AMD", "AVGO", "INTC", "MU", "ORCL", "ADBE")},
+    **{symbol: "XLC" for symbol in ("META", "GOOGL", "GOOG", "NFLX", "DIS")},
+    **{symbol: "XLY" for symbol in ("AMZN", "TSLA", "HD", "NKE")},
+    **{symbol: "XLF" for symbol in ("JPM", "BAC", "WFC", "GS", "C", "V", "MA", "PYPL", "COIN", "HOOD")},
+    **{symbol: "XLE" for symbol in ("XOM", "CVX", "OXY", "SLB")},
+    **{symbol: "XLV" for symbol in ("UNH", "LLY", "PFE", "MRK", "ABBV", "JNJ")},
+    **{symbol: "XLP" for symbol in ("WMT", "COST")},
+    **{symbol: "XLI" for symbol in ("BA", "CAT", "GE")},
+}
+
 
 @dataclass(frozen=True)
 class Settings:

@@ -1,10 +1,17 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pandas as pd
 import requests
 
+from .data_quality import (
+    eastern_display,
+    latest_market_timestamp,
+    parse_market_timestamp,
+    timestamp_freshness,
+    validate_option_chain,
+)
 from .models import DataMeta
 
 
@@ -36,7 +43,15 @@ class TradierClient:
         raw = payload.get("expirations", {}).get("date", [])
         if isinstance(raw, str):
             raw = [raw]
-        return [date.fromisoformat(item) for item in raw]
+        expirations = []
+        for item in raw:
+            try:
+                parsed = date.fromisoformat(str(item))
+            except (TypeError, ValueError):
+                continue
+            if parsed >= date.today():
+                expirations.append(parsed)
+        return sorted(set(expirations))
 
     def test_connection(self) -> dict:
         """Validate credentials with a harmless read-only market-clock request."""
@@ -63,6 +78,7 @@ class TradierClient:
         latest = quote.get("last")
         if latest is None:
             latest = quote.get("close")
+        quote_at = latest_market_timestamp(quote.get("trade_date"), quote.get("bid_date"), quote.get("ask_date"))
         return {
             "symbol": quote.get("symbol", symbol.upper()),
             "latest": latest,
@@ -71,6 +87,9 @@ class TradierClient:
             "bid": quote.get("bid"),
             "ask": quote.get("ask"),
             "trade_date": quote.get("trade_date"),
+            "quote_timestamp": quote_at.isoformat() if quote_at is not None else None,
+            "quote_time_eastern": eastern_display(quote_at),
+            "freshness": timestamp_freshness(quote_at),
             "prevclose": quote.get("prevclose"),
             "change": quote.get("change"),
             "change_percentage": quote.get("change_percentage"),
@@ -99,7 +118,8 @@ class TradierClient:
         })
         frame.index = pd.to_datetime(frame.pop("date"))
         frame = frame[["Open", "High", "Low", "Close", "Volume"]].apply(pd.to_numeric, errors="coerce").dropna(subset=["Close"])
-        observed = pd.Timestamp(frame.index[-1]).isoformat()
+        session_date = pd.Timestamp(frame.index[-1]).date()
+        observed = pd.Timestamp(datetime.combine(session_date, time(16, 0))).tz_localize("America/New_York").tz_convert("UTC").isoformat()
         sandbox = "sandbox" in self.base_url
         note = "Sandbox data is delayed 15 minutes." if sandbox else "Production timing depends on the account's market-data entitlements; verify observation timestamps."
         return frame, DataMeta("Official Tradier API", pd.Timestamp.now(tz="UTC").isoformat(), False, sandbox, note, observed)
@@ -109,46 +129,32 @@ class TradierClient:
         raw = payload.get("options", {}).get("option", [])
         if isinstance(raw, dict):
             raw = [raw]
-        rows = []
-        for item in raw:
-            greeks = item.get("greeks") or {}
-            quote_timestamp = _latest_timestamp(item.get("bid_date"), item.get("ask_date"), item.get("trade_date"))
-            rows.append({
-                "symbol": symbol.upper(), "expiration": expiration, "option_type": item.get("option_type"),
-                "strike": item.get("strike"), "bid": item.get("bid"), "ask": item.get("ask"),
-                "delta": greeks.get("delta"), "open_interest": item.get("open_interest") or 0,
-                "volume": item.get("volume") or 0,
-                "gamma": greeks.get("gamma"), "theta": greeks.get("theta"),
-                "vega": greeks.get("vega"), "rho": greeks.get("rho"),
-                "mid_iv": greeks.get("mid_iv"), "quote_timestamp": quote_timestamp,
-            })
-        frame = pd.DataFrame(rows)
-        observed = ""
-        if not frame.empty and frame["quote_timestamp"].notna().any():
-            observed = pd.to_datetime(frame["quote_timestamp"], utc=True).max().isoformat()
+        validated = validate_option_chain(raw, symbol, expiration)
+        frame = validated.frame
+        quote_times = [parse_market_timestamp(value) for value in frame.get("quote_timestamp", pd.Series(dtype=object))]
+        greek_times = [parse_market_timestamp(value) for value in frame.get("greeks_timestamp", pd.Series(dtype=object))]
+        observed_timestamp = max((item for item in quote_times if item is not None), default=None)
+        greeks_timestamp = max((item for item in greek_times if item is not None), default=None)
+        observed = observed_timestamp.isoformat() if observed_timestamp is not None else ""
         sandbox = "sandbox" in self.base_url
-        note = "Sandbox data is delayed 15 minutes. Missing Greeks remain missing." if sandbox else "Production timing depends on entitlement. Missing Greeks remain missing; no estimates are substituted."
-        meta = DataMeta("Official Tradier API", pd.Timestamp.now(tz="UTC").isoformat(), False, sandbox, note, observed)
+        base_note = "Sandbox data is delayed 15 minutes." if sandbox else "Production timing depends on entitlement."
+        validation_note = f" {validated.rejected_rows} malformed contract(s) rejected." if validated.rejected_rows else ""
+        warnings = " " + " ".join(validated.warnings) if validated.warnings else ""
+        note = f"{base_note} Missing Greeks remain missing; no estimates are substituted.{validation_note}{warnings}"
+        meta = DataMeta(
+            "Official Tradier API", pd.Timestamp.now(tz="UTC").isoformat(), False, sandbox, note,
+            observed, "", observed, greeks_timestamp.isoformat() if greeks_timestamp is not None else "",
+        )
         return frame, meta
 
 
 def _timestamp(value: object) -> pd.Timestamp | None:
-    if value in (None, "", 0):
-        return None
-    try:
-        numeric = float(value)
-        unit = "ms" if numeric > 10_000_000_000 else "s"
-        return pd.to_datetime(numeric, unit=unit, utc=True)
-    except (TypeError, ValueError, OverflowError):
-        try:
-            return pd.to_datetime(value, utc=True)
-        except (TypeError, ValueError):
-            return None
+    return parse_market_timestamp(value)
 
 
 def _latest_timestamp(*values: object) -> str | None:
-    parsed = [item for item in (_timestamp(value) for value in values) if item is not None]
-    return max(parsed).isoformat() if parsed else None
+    parsed = latest_market_timestamp(*values)
+    return parsed.isoformat() if parsed is not None else None
 
 
 def chain_data_is_stale(chain: pd.DataFrame, now: datetime | None = None) -> bool:
@@ -158,11 +164,17 @@ def chain_data_is_stale(chain: pd.DataFrame, now: datetime | None = None) -> boo
     current = pd.Timestamp(now or datetime.now(timezone.utc))
     if current.tzinfo is None:
         current = current.tz_localize("UTC")
-    latest = pd.to_datetime(chain["quote_timestamp"], utc=True, errors="coerce").max()
-    if pd.isna(latest):
+    parsed = chain["quote_timestamp"].map(parse_market_timestamp)
+    valid = [item for item in parsed if item is not None and not pd.isna(item)]
+    if len(valid) / len(chain) < 0.8:
+        return True
+    latest = max(valid, default=None)
+    if latest is None:
         return True
     # During regular US market hours, quotes older than 30 minutes are stale.
     eastern_now = current.tz_convert("America/New_York")
+    if latest.to_pydatetime() > current.to_pydatetime() + timedelta(minutes=5):
+        return True
     in_session = eastern_now.weekday() < 5 and (9, 30) <= (eastern_now.hour, eastern_now.minute) <= (16, 15)
     quote_age_seconds = (current.to_pydatetime() - latest.to_pydatetime()).total_seconds()
     if in_session and quote_age_seconds > 30 * 60:

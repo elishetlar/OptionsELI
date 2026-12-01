@@ -25,3 +25,11 @@ def test_put_credit_math_and_payoff():
 def test_missing_greeks_are_excluded():
     chain = pd.DataFrame([{"option_type": "call", "expiration": date(2030, 1, 18), "strike": 100, "bid": 1, "ask": 1.1, "delta": None, "open_interest": 999}])
     assert build_credit_spreads(chain, "XYZ", "call_credit") == []
+
+
+def test_live_mode_rejects_contracts_without_quote_timestamps():
+    chain = pd.DataFrame([
+        {"option_type": "put", "expiration": date(2030, 1, 18), "strike": 100, "bid": 1.5, "ask": 1.6, "delta": -.12, "open_interest": 1000},
+        {"option_type": "put", "expiration": date(2030, 1, 18), "strike": 95, "bid": .45, "ask": .55, "delta": -.05, "open_interest": 800},
+    ])
+    assert build_credit_spreads(chain, "XYZ", "put_credit", transaction_cost=0, require_quote_timestamp=True) == []

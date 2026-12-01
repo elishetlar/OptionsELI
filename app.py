@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from optionseli.backtest import underlying_signal_test
-from optionseli.config import DEFAULTS, LIQUID_UNIVERSE, get_settings
+from optionseli.backtest import directional_test_summary, walk_forward_directional_test
+from optionseli.config import DEFAULTS, LIQUID_UNIVERSE, SECTOR_ETF_BY_SYMBOL, get_settings
 from optionseli.database import add_trade, connect, journal_metrics, load_trades
 from optionseli.demo_data import demo_option_chain, demo_prices
+from optionseli.directional import HORIZON_LABELS, assess_direction
+from optionseli.data_quality import eastern_display
+from optionseli.events import events_through_expiration, trading_days_until, upcoming_economic_events
 from optionseli.diagnostics import log_event, log_failure
 from optionseli.indicators import calculate_indicators, latest_snapshot
 from optionseli.market_data import yahoo_history
@@ -55,6 +59,9 @@ input, textarea, [data-baseweb="input"], [data-baseweb="select"]>div, [data-base
 .status-live { color:#38dfa9 !important; background:#0c2b23; border-color:#226451; }
 .status-offline { color:#ff6f7d !important; background:#32151a; border-color:#71313a; }
 .feature-card { background:#0d1520; border:1px solid var(--border); border-radius:10px; padding:12px 14px; color:#cbd4df !important; }
+.direction-panel { background:linear-gradient(135deg,#102132,#0d171f); border:1px solid #2d5360; border-radius:14px; padding:18px; margin:.5rem 0 1rem; }
+.direction-panel .label { color:#9eacbd !important; font-size:.78rem; letter-spacing:.08em; text-transform:uppercase; }
+.direction-panel .assessment { color:#f7fafc !important; font-size:1.55rem; font-weight:800; margin-top:4px; }
 hr { border-color:#253246 !important; }
 @media (max-width: 768px) {
   .block-container { padding:1rem .8rem 4rem !important; }
@@ -87,13 +94,16 @@ def source_line(meta) -> None:
         state, kind = "DELAYED DATA", "delayed"
     else:
         state, kind = "PROVIDER DATA · VERIFY TIMESTAMP", "live"
-    observed = f" · Latest observation: {meta.observed_at}" if getattr(meta, "observed_at", "") else ""
-    note = f"Source: {meta.source} · Retrieved: {meta.retrieved_at}{observed} · {meta.note}"
+    observed = f" · Observation: {eastern_display(meta.observed_at)}" if getattr(meta, "observed_at", "") else ""
+    chain_time = f" · Chain: {eastern_display(meta.chain_observed_at)}" if getattr(meta, "chain_observed_at", "") else ""
+    greeks_time = f" · Greeks: {eastern_display(meta.greeks_at)}" if getattr(meta, "greeks_at", "") else ""
+    note = f"Source: {meta.source} · Retrieved: {eastern_display(meta.retrieved_at)}{observed}{chain_time}{greeks_time} · {meta.note}"
     data_badge(state, kind, note)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
 def get_prices(symbol: str, demo: bool):
+    symbol = symbol.strip().upper()
     if demo:
         return demo_prices(symbol)
     if settings.tradier_token:
@@ -108,8 +118,20 @@ def get_prices(symbol: str, demo: bool):
 
 @st.cache_data(ttl=60, show_spinner=False)
 def get_tradier_quote(symbol: str):
+    symbol = symbol.strip().upper()
     get_api_limiter(settings.api_calls_per_minute).acquire()
     return TradierClient(settings.tradier_token, settings.tradier_base_url).quote(symbol)
+
+
+def get_sector_history(symbol: str, demo: bool):
+    sector_symbol = SECTOR_ETF_BY_SYMBOL.get(symbol.upper())
+    if not sector_symbol:
+        return None
+    try:
+        return get_prices(sector_symbol, demo)[0]
+    except Exception as exc:
+        log_failure("sector_history_failed", exc, symbol=symbol, sector=sector_symbol)
+        return None
 
 
 @st.cache_resource
@@ -117,21 +139,25 @@ def get_api_limiter(limit: int) -> SlidingWindowRateLimiter:
     return SlidingWindowRateLimiter(limit, 60)
 
 
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_verified_events(include_bls: bool):
+    return upcoming_economic_events(include_bls=include_bls)
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def get_tradier_expirations(symbol: str):
+    symbol = symbol.strip().upper()
     get_api_limiter(settings.api_calls_per_minute).acquire()
     return TradierClient(settings.tradier_token, settings.tradier_base_url).expirations(symbol)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_tradier_chain(symbol: str, expiration_iso: str):
+    symbol = symbol.strip().upper()
     get_api_limiter(settings.api_calls_per_minute).acquire()
     client = TradierClient(settings.tradier_token, settings.tradier_base_url)
     chain, meta = client.option_chain(symbol, date.fromisoformat(expiration_iso))
-    meta = type(meta)(
-        meta.source, meta.retrieved_at, meta.is_synthetic, meta.is_delayed,
-        f"{meta.note} Cached for up to 5 minutes.", meta.observed_at,
-    )
+    meta = replace(meta, note=f"{meta.note} Cached for up to 5 minutes.")
     return chain, meta
 
 
@@ -146,7 +172,8 @@ def chart_prices(df: pd.DataFrame, symbol: str):
 
 def analyze_credit_spread_symbol(
     symbol, demo, dte, directions, delta_range, target_credit, credit_tolerance,
-    loss_range, widths, max_ba, min_oi, fees, min_ror, market_regime,
+    loss_range, widths, max_ba, min_oi, fees, min_ror, market_regime, horizon,
+    benchmark_history, sector_history, catalysts, reject_event_crossing,
 ):
     """Fetch and rank one symbol without substituting demo data after a live failure."""
     price_df, price_meta = get_prices(symbol, demo)
@@ -157,6 +184,8 @@ def analyze_credit_spread_symbol(
         quote = get_tradier_quote(symbol)
         if quote.get("latest") is None:
             raise TradierError(f"Tradier returned no usable current price for {symbol}")
+        if quote.get("freshness") in {"Stale", "Unavailable", "Inconsistent future timestamp"}:
+            raise TradierError(f"Tradier quote for {symbol} is {quote.get('freshness', 'unavailable').lower()}; No Trade")
         spot = float(quote["latest"])
         expirations = get_tradier_expirations(symbol)
         eligible = [x for x in expirations if dte[0] <= (x - date.today()).days <= dte[1]][:settings.max_expirations_per_scan]
@@ -172,22 +201,29 @@ def analyze_credit_spread_symbol(
             raise TradierError(f"{symbol} option quotes are stale or lack verifiable timestamps; No Trade")
 
     snapshot = latest_snapshot(price_df)
-    signal = assess_trend(price_df, price_meta)
+    chain_iv = pd.to_numeric(chain.get("mid_iv", pd.Series(dtype=float)), errors="coerce").dropna()
+    implied_volatility = float(chain_iv.median()) if not chain_iv.empty else None
+    signal = assess_direction(price_df, horizon, price_meta, benchmark_history, sector_history, implied_volatility)
     decision = choose_strategy(signal, market_regime)
     rankings = {}
+    event_rejections = {}
     for key in directions:
         candidates = build_credit_spreads(
             chain, symbol, key, delta_range[0], delta_range[1], target_credit,
             credit_tolerance, loss_range[0], loss_range[1], tuple(widths),
-            max_ba, int(min_oi), fees,
+            max_ba, int(min_oi), fees, underlying_price=spot, atr=snapshot.get("ATR"),
+            require_quote_timestamp=not demo,
         )
         scored = (score_candidate_with_context(c, snapshot, signal, market_regime) for c in candidates)
-        rankings[key] = [] if (signal.stale or market_regime.stale) else sorted(
-            (c for c in scored if c.return_on_risk >= min_ror), key=lambda x: x.score, reverse=True
-        )
+        eligible = [c for c in scored if c.return_on_risk >= min_ror]
+        event_rejections[key] = sum(bool(events_through_expiration(catalysts, c.expiration)) for c in eligible)
+        if reject_event_crossing:
+            eligible = [c for c in eligible if not events_through_expiration(catalysts, c.expiration)]
+        rankings[key] = [] if (signal.stale or market_regime.stale) else sorted(eligible, key=lambda x: x.score, reverse=True)
     return {
         "symbol": symbol, "spot": spot, "price_meta": price_meta, "chain_meta": chain_meta,
         "chain": chain, "signal": signal, "decision": decision, "rankings": rankings,
+        "event_rejections": event_rejections,
     }
 
 
@@ -195,6 +231,12 @@ st.sidebar.title("OptionsELI")
 st.sidebar.caption("Market & options research")
 pages = available_pages(settings.public_mode)
 page = st.sidebar.radio("Workspace", pages)
+if st.sidebar.button("Refresh market data", help="Clears cached quotes, histories, chains and symbol-specific results."):
+    st.cache_data.clear()
+    for key in tuple(st.session_state):
+        if key.startswith("scan_result_"):
+            del st.session_state[key]
+    st.rerun()
 hosted_tradier_allowed = settings.public_tradier_authorized or (
     settings.private_cloud_mode and settings.private_cloud_tradier_authorized
 )
@@ -244,7 +286,8 @@ if page == "Market Overview":
                 previous = float(df.Close.iloc[-2])
                 change_pct = (current_price / previous - 1) * 100
             column.metric(symbol, f"{current_price:.2f}", f"{float(change_pct):.2f}%" if change_pct is not None else "Unavailable")
-            column.caption(f"{snap['Trend']} · RSI {snap['RSI']:.1f}")
+            quote_label = f" · {quote.get('freshness', 'Unavailable')} · Quote {quote.get('quote_time_eastern', 'Unavailable')}" if not demo and settings.tradier_token else ""
+            column.caption(f"{snap['Trend']} · RSI {snap['RSI']:.1f}{quote_label}")
         except Exception as exc:
             log_failure("market_overview_symbol_failed", exc, symbol=symbol)
             column.error(f"{symbol}: {exc}")
@@ -268,10 +311,19 @@ if page == "Market Overview":
     else:
         st.warning("Market history is temporarily unavailable. Try again later or use Demonstration mode.")
     st.subheader("Economic events")
-    st.info("No verified economic-calendar provider is configured. OptionsELI intentionally displays no events rather than inventing dates. Add an approved calendar source in Phase 2.")
+    events, event_warnings = get_verified_events(include_bls=not demo)
+    upcoming = events[:8]
+    if upcoming:
+        st.dataframe(pd.DataFrame([{
+            "Event": event.name, "Date/time (ET)": eastern_display(event.occurs_at),
+            "Trading days": trading_days_until(event), "Source": event.source,
+        } for event in upcoming]), hide_index=True, width="stretch")
+    if event_warnings: st.warning(" ".join(event_warnings))
+    st.caption("Company earnings dates remain unavailable until an appropriately licensed provider is configured; no dates are inferred.")
 
 elif page == "Stock Scanner":
     st.title("Stock Scanner")
+    horizon = st.selectbox("Forecast horizon", list(HORIZON_LABELS), index=2, format_func=HORIZON_LABELS.get, key="stock_horizon")
     selected = st.multiselect(
         "Universe (50 liquid stocks and ETFs)", LIQUID_UNIVERSE,
         default=LIQUID_UNIVERSE[:10], max_selections=20 if settings.public_mode else None,
@@ -281,10 +333,24 @@ elif page == "Stock Scanner":
     if st.button("Run stock scan", type="primary"):
         rows, last_meta, failures = [], None, []
         progress = st.progress(0)
+        try:
+            benchmark_history, _ = get_prices("SPY", demo)
+        except Exception as exc:
+            benchmark_history = None
+            log_failure("stock_scan_benchmark_failed", exc)
         for i, symbol in enumerate(selected):
             try:
                 df, last_meta = get_prices(symbol, demo)
-                row = {"Symbol": symbol, **latest_snapshot(df)}
+                sector_history = get_sector_history(symbol, demo)
+                direction = assess_direction(df, horizon, last_meta, benchmark_history if symbol != "SPY" else None, sector_history)
+                snapshot = latest_snapshot(df)
+                row = {
+                    "Symbol": symbol, "Assessment": direction.classification,
+                    "Bullish score": direction.bullish_score, "Bearish score": direction.bearish_score,
+                    "Evidence quality": direction.evidence_quality, "Trend strength": direction.trend_strength,
+                    "Reversal risk": direction.reversal_risk, "Price": snapshot.get("Price"),
+                    "ATR %": snapshot.get("ATR %"), "RSI": snapshot.get("RSI"),
+                }
                 if not demo and settings.tradier_token:
                     quote = get_tradier_quote(symbol)
                     if quote.get("latest") is not None:
@@ -297,7 +363,9 @@ elif page == "Stock Scanner":
             progress.progress((i + 1) / max(1, len(selected)))
         result = pd.DataFrame(rows)
         if trend_filter != "All" and not result.empty:
-            result = result[result.Trend == trend_filter]
+            result = result[result.Assessment.str.contains(trend_filter, case=False, na=False)]
+        if not result.empty:
+            result = result.sort_values(["Evidence quality", "Bullish score", "Bearish score"], ascending=[False, False, False])
         st.dataframe(result, width="stretch", hide_index=True, column_config={"Price": st.column_config.NumberColumn(format="$%.2f"), "RSI": st.column_config.NumberColumn(format="%.1f")})
         if last_meta: source_line(last_meta)
         if failures: st.warning("Some symbols failed: " + " | ".join(failures))
@@ -312,7 +380,7 @@ elif page == "Options Scanner":
             st.error("Live Tradier options data is unavailable in the hosted edition pending explicit Tradier authorization. Turn on Demonstration mode to use the scanner with clearly labeled synthetic data.")
         else:
             st.error("Options scanning is unavailable because the server-side market-data connection is not configured. Demonstration mode remains available.")
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     if settings.public_mode:
         symbols = c1.multiselect("Underlyings (up to 5)", LIQUID_UNIVERSE, default=["SPY"], max_selections=5)
     else:
@@ -320,6 +388,7 @@ elif page == "Options Scanner":
         symbols = list(dict.fromkeys(item.strip().upper() for item in raw_symbols.split(",") if item.strip()))[:5]
     strategy = c2.selectbox("Strategy", ["Automatic — evaluate both", "Put credit spread", "Call credit spread"])
     dte = c3.slider("Days to expiration", 1, 90, (DEFAULTS["dte_min"], DEFAULTS["dte_max"]))
+    horizon = c4.selectbox("Forecast horizon", list(HORIZON_LABELS), index=2, format_func=HORIZON_LABELS.get, key="options_horizon")
     c1, c2, c3, c4 = st.columns(4)
     delta_range = c1.slider("Absolute short delta", 0.01, 0.50, (DEFAULTS["delta_min"], DEFAULTS["delta_max"]), .01)
     target_credit = c2.number_input("Target credit per share", .05, 10.0, DEFAULTS["target_credit"], .05)
@@ -331,7 +400,10 @@ elif page == "Options Scanner":
     min_oi = c3.number_input("Minimum leg open interest", 0, 100000, DEFAULTS["min_open_interest"], 25)
     fees = c4.number_input("Round-trip costs / spread", 0.0, 50.0, DEFAULTS["transaction_cost"], .10)
     min_ror = st.slider("Minimum return on risk (%)", 0.0, 50.0, 5.0, 0.5)
-    st.info("Earnings and major economic events: unavailable — no verified event provider is configured. Event dates are not inferred and are not used in ranking.")
+    reject_event_crossing = st.checkbox("Reject spreads crossing verified high-impact economic events", value=True)
+    catalysts, catalyst_warnings = get_verified_events(include_bls=not demo)
+    if catalyst_warnings: st.warning(" ".join(catalyst_warnings))
+    st.info("Verified FOMC and official BLS CPI/PPI/employment events are checked. Company earnings remain unavailable and are never inferred.")
     if st.button("Scan option chains", type="primary", disabled=not scan_available):
         if not symbols:
             st.error("Select at least one underlying.")
@@ -340,8 +412,8 @@ elif page == "Options Scanner":
         else:
             try:
                 regime_data = {item: get_prices(item, demo) for item in ("SPY", "QQQ", "VIX")}
-                spy_signal = assess_trend(*regime_data["SPY"])
-                qqq_signal = assess_trend(*regime_data["QQQ"])
+                spy_signal = assess_direction(regime_data["SPY"][0], horizon, regime_data["SPY"][1])
+                qqq_signal = assess_direction(regime_data["QQQ"][0], horizon, regime_data["QQQ"][1])
                 market_regime = assess_market_regime(
                     spy_signal, qqq_signal, regime_data["VIX"][0], regime_data["VIX"][1]
                 )
@@ -352,19 +424,37 @@ elif page == "Options Scanner":
                         result = analyze_credit_spread_symbol(
                             symbol, demo, dte, directions, delta_range, target_credit,
                             credit_tolerance, loss_range, width, max_ba, min_oi, fees,
-                            min_ror, market_regime,
+                            min_ror, market_regime, horizon, regime_data["SPY"][0],
+                            get_sector_history(symbol, demo),
+                            catalysts,
+                            reject_event_crossing,
                         )
                     except (RateLimitExceeded, TradierError, RuntimeError, ValueError) as exc:
                         log_failure("options_scan_symbol_failed", exc, symbol=symbol)
                         failures.append(f"{symbol}: {exc}")
                         continue
                     signal, decision, rankings = result["signal"], result["decision"], result["rankings"]
+                    rejected_events = result["event_rejections"]
                     st.header(f"{symbol} · ${result['spot']:.2f}")
                     signal_cols = st.columns(4)
                     signal_cols[0].metric("Trend", signal.classification)
                     signal_cols[1].metric("Bullish", f"{signal.bullish_score:.1f}/100")
                     signal_cols[2].metric("Bearish", f"{signal.bearish_score:.1f}/100")
                     signal_cols[3].metric("Market regime", market_regime.classification)
+                    st.markdown(f"<div class='direction-panel'><div class='label'>{HORIZON_LABELS[horizon]}</div><div class='assessment'>{signal.classification}</div></div>", unsafe_allow_html=True)
+                    score_visuals = st.columns(2)
+                    with score_visuals[0]:
+                        st.caption("Bullish evidence score · heuristic, not probability")
+                        st.progress(int(signal.bullish_score))
+                    with score_visuals[1]:
+                        st.caption("Bearish evidence score · heuristic, not probability")
+                        st.progress(int(signal.bearish_score))
+                    st.write(signal.summary)
+                    decision_cols = st.columns(4)
+                    decision_cols[0].metric("Evidence quality", f"{signal.evidence_quality:.0f}%")
+                    decision_cols[1].metric("Trend strength", signal.trend_strength)
+                    decision_cols[2].metric("Reversal risk", signal.reversal_risk)
+                    decision_cols[3].metric("Expected move", f"±${signal.expected_move:.2f}" if signal.expected_move else "Unavailable")
                     if strategy.startswith("Automatic"):
                         if decision.preferred_strategy is None:
                             st.error("NO TRADE — " + " ".join(decision.reasons))
@@ -373,24 +463,45 @@ elif page == "Options Scanner":
                         else:
                             st.success(f"Automatic selection: {decision.classification}. " + " ".join(decision.reasons))
                     with st.expander(f"{symbol} signal evidence"):
-                        st.write(list(signal.components)); st.write("Market regime", list(market_regime.explanations))
+                        st.write("Bullish evidence", list(signal.bullish_evidence) or ["None verified"])
+                        st.write("Bearish evidence", list(signal.bearish_evidence) or ["None verified"])
+                        st.write("Conflicts / risks", list(signal.conflicts) or ["None identified"])
+                        st.write("Score breakdown", signal.score_breakdown)
+                        st.write("Market regime", list(market_regime.explanations))
                         if signal.unavailable: st.write("Unavailable inputs", list(signal.unavailable))
+                    comparison_columns = st.columns(2)
+                    for comparison_column, (key, heading) in zip(comparison_columns, (("put_credit", "Best put credit spread"), ("call_credit", "Best call credit spread"))):
+                        with comparison_column:
+                            st.markdown(f"#### {heading}")
+                            if rankings.get(key):
+                                top = rankings[key][0]
+                                st.metric("Spread quality score", f"{top.score:.1f}/100")
+                                st.write(f"{top.expiration} · short {top.short_strike:g} / long {top.long_strike:g}")
+                                st.caption(f"Credit ${top.midpoint_credit:.2f} midpoint · max risk ${top.max_loss:.0f} · return on risk {top.return_on_risk:.1f}%")
+                            else:
+                                st.error("No qualifying spread")
+                    st.caption("Directional evidence scores describe the underlying thesis. Spread quality scores separately rank liquidity, strike placement, regime alignment, and risk/reward.")
                     for key, heading in (("put_credit", "Put credit spreads"), ("call_credit", "Call credit spreads")):
                         if key not in rankings: continue
                         ranked = rankings[key]
                         st.subheader(heading)
                         if not ranked:
-                            st.info("No qualifying spreads in this direction."); continue
+                            event_note = f" {rejected_events.get(key, 0)} candidate(s) crossed a verified event." if rejected_events.get(key) else ""
+                            st.info("No qualifying spreads in this direction." + event_note); continue
                         all_ranked.extend(ranked)
                         st.dataframe(pd.DataFrame([{
                             "Symbol": c.symbol, "Score": c.score, "Expiration": c.expiration,
                             "Short": c.short_strike, "Long": c.long_strike,
                             "Mid credit": c.midpoint_credit, "Conservative credit": c.conservative_credit,
                             "Max profit after costs": c.max_profit, "Max loss after costs": c.max_loss,
+                            "Conservative max profit": c.conservative_max_profit, "Conservative max loss": c.conservative_max_loss,
                             "Breakeven": c.breakeven, "Reward/risk": round(c.max_profit / c.max_loss, 3),
                             "Return on risk %": c.return_on_risk, "Combined bid-ask": c.bid_ask_width,
                             "|Delta|": abs(c.short_delta or 0), "Delta-based OTM estimate %": c.estimated_otm_probability,
                             "OI": c.open_interest, "Transaction costs": c.transaction_cost,
+                            "Option volume": c.option_volume, "IV": c.implied_volatility,
+                            "Short distance $": c.short_distance, "Short distance %": c.short_distance_percent,
+                            "Short distance ATR": c.short_distance_atr, "Data freshness": c.freshness,
                             f"Distance beyond {c.technical_level}": c.technical_distance,
                             "Distance (ATR)": c.technical_distance_atr,
                         } for c in ranked]), width="stretch", hide_index=True)
@@ -405,6 +516,15 @@ elif page == "Options Scanner":
                         st.warning("Contracts with missing Tradier Greeks were excluded; no estimates were substituted.")
                 if failures: st.warning("Unavailable symbols: " + " | ".join(failures))
                 if all_ranked:
+                    global_ranked = sorted(all_ranked, key=lambda candidate: candidate.score, reverse=True)
+                    st.subheader("Cross-symbol spread opportunity ranking")
+                    st.dataframe(pd.DataFrame([{
+                        "Rank": index + 1, "Symbol": candidate.symbol,
+                        "Strategy": candidate.strategy.replace("_", " ").title(), "Score": candidate.score,
+                        "Expiration": candidate.expiration, "Strikes": f"{candidate.short_strike:g}/{candidate.long_strike:g}",
+                        "Credit": candidate.midpoint_credit, "Max loss": candidate.max_loss,
+                        "Return on risk %": candidate.return_on_risk, "Freshness": candidate.freshness,
+                    } for index, candidate in enumerate(global_ranked[:20])]), hide_index=True, width="stretch")
                     labels = [f"{c.symbol} · {c.strategy} · {c.expiration} · {c.short_strike}/{c.long_strike} · {c.score}" for c in all_ranked]
                     chosen = all_ranked[labels.index(st.selectbox("Expiration payoff chart", labels))]
                     prices = np.linspace(chosen.long_strike - chosen.width, chosen.short_strike + chosen.width, 180)
@@ -447,23 +567,46 @@ elif page == "Trade Journal" and not settings.public_mode:
 
 elif page == "Testing Lab":
     st.title("Paper Trading & Historical Testing Lab")
-    st.warning("This v1 lab tests lagged underlying-price signals only. It does not fabricate historical option chains and cannot claim historical spread performance.")
+    st.warning("This lab walk-forward tests point-in-time underlying assessments only. It does not fabricate historical option chains and cannot claim historical spread profitability.")
     symbol = st.selectbox("Underlying", LIQUID_UNIVERSE)
-    holding = st.slider("Forward holding period (trading days)", 1, 30, 10)
+    holding = st.selectbox("Forecast horizon", list(HORIZON_LABELS), index=2, format_func=HORIZON_LABELS.get, key="test_horizon")
     costs = st.number_input("Underlying-model transaction cost (basis points)", 0.0, 100.0, 5.0)
     if st.button("Run signal test", type="primary"):
         try:
             df, meta = get_prices(symbol, demo)
-            result = underlying_signal_test(df, holding, costs)
+            benchmark, _ = get_prices("SPY", demo)
+            result = walk_forward_directional_test(df, holding, benchmark, costs)
             if result.empty:
                 st.info("Not enough history for this test.")
             else:
-                active = result.loc[result.signal == 1, "test_return"]
-                average = active.mean() if not active.empty else float("nan")
-                st.metric("Average conditional forward return", f"{average*100:.2f}%" if pd.notna(average) else "Unavailable")
-                curve = (1 + result.test_return.fillna(0)).cumprod()
+                summary = directional_test_summary(result)
+                metrics = st.columns(6)
+                accuracy = summary.get("accuracy")
+                metrics[0].metric("Directional accuracy", f"{accuracy*100:.1f}%" if pd.notna(accuracy) else "Unavailable")
+                metrics[1].metric("Signals / observations", f"{summary['trade_signals']} / {summary['observations']}")
+                metrics[2].metric("No Trade frequency", f"{summary['no_trade_frequency']*100:.1f}%")
+                metrics[3].metric("Avg signed return after cost", f"{summary['average_signed_return_after_cost']*100:.2f}%" if pd.notna(summary.get("average_signed_return_after_cost")) else "Unavailable")
+                metrics[4].metric("Max adverse movement", f"{summary['maximum_adverse_movement']*100:.2f}%" if pd.notna(summary.get("maximum_adverse_movement")) else "Unavailable")
+                metrics[5].metric("False-positive rate", f"{summary['false_positive_rate']*100:.1f}%" if pd.notna(summary.get("false_positive_rate")) else "Unavailable")
+                if pd.notna(accuracy):
+                    st.caption(f"95% Wilson interval: {summary['accuracy_ci_low']*100:.1f}%–{summary['accuracy_ci_high']*100:.1f}% · Out-of-sample signals: {summary['out_of_sample_signals']} · OOS accuracy: {summary['out_of_sample_accuracy']*100:.1f}% · OOS average after cost: {summary['out_of_sample_average_after_cost']*100:.2f}%")
+                by_direction = result[result.trade_signal].groupby("classification").agg(
+                    Sample=("correct", "size"), Accuracy=("correct", "mean"),
+                    Average_forward_return=("forward_return", "mean"),
+                    Average_after_cost=("signed_return_after_cost", "mean"),
+                ).reset_index()
+                st.subheader("Performance by assessment")
+                st.dataframe(by_direction, hide_index=True, width="stretch")
+                scored = result[result.trade_signal].copy()
+                scored["dominant_score"] = scored[["bullish_score", "bearish_score"]].max(axis=1)
+                scored["score_range"] = pd.cut(scored.dominant_score, [0, 55, 65, 75, 85, 100], include_lowest=True)
+                st.subheader("Performance by score range")
+                st.dataframe(scored.groupby("score_range", observed=True).agg(Sample=("correct", "size"), Accuracy=("correct", "mean"), Average_return=("forward_return", "mean")).reset_index(), hide_index=True, width="stretch")
+                st.subheader("Performance by market regime")
+                st.dataframe(scored.groupby("market_regime").agg(Sample=("correct", "size"), Accuracy=("correct", "mean"), Average_after_cost=("signed_return_after_cost", "mean")).reset_index(), hide_index=True, width="stretch")
+                curve = (1 + result.signed_return_after_cost.fillna(0)).cumprod()
                 st.line_chart(curve)
-                st.caption("Signals are shifted one bar to avoid look-ahead bias; future returns are used only as outcomes. This is not an options backtest.")
+                st.caption("Each assessment uses only rows available on its as-of date. The final 30% is labeled out-of-sample. The fixed 50-symbol universe can still carry survivorship bias. This is an underlying-direction study, not an options backtest or calibrated probability model.")
             source_line(meta)
         except Exception as exc:
             log_failure("testing_lab_failed", exc, symbol=symbol)

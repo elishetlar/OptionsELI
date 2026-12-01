@@ -18,6 +18,11 @@ liquid-stock scanning, and put/call credit-spread evaluation. It never places or
 - Official Tradier read-only production quotes, history, expirations, and option chains
 - Automatic or manual put/call credit-spread construction with matching expirations
 - Bullish/bearish signal scoring, SPY/QQQ/VIX regime filtering, and No Trade outcomes
+- Horizon-specific 1/3/5/10/20-day directional assessments with grouped trend,
+  momentum, volume, volatility, relative-strength, and technical-level evidence
+- Verified FOMC and official BLS CPI/PPI/employment catalyst warnings
+- Walk-forward directional evaluation with chronological out-of-sample results,
+  sample sizes, confidence intervals, false positives, and adverse movement
 - Adjustable risk, delta, credit, width, liquidity, and cost filters
 - Midpoint and conservative execution estimates, payoff chart, and explainable score
 - SQLite trade journal and honest underlying-signal testing scaffold
@@ -88,6 +93,8 @@ pytest -q
 - Production timing depends on the account entitlement and instrument. Provider
   timestamps are displayed; sandbox feeds are delayed.
 - Contracts without Greeks are excluded, and model Greeks are not substituted.
+- Tradier timestamps are normalized to UTC internally and displayed in US Eastern
+  time; quote, chain, retrieval, and Greek calculation times remain distinct.
 - The displayed OTM estimate is `1 − |short delta|`, clearly labeled as a rough
   model-based approximation—not a calibrated probability or guarantee.
 - The earnings exclusion blocks individual-stock scans when no verified calendar is
@@ -97,6 +104,7 @@ pytest -q
 
 ## Current limits / next work
 
-Earnings and economic calendars, prospective option-chain storage, additional option
-strategies, richer paper-trade lifecycle tracking, and genuine historical options
-backtests remain for later phases. No OpenAI key is needed for any core feature.
+Company earnings dates still require an appropriately licensed provider. Prospective
+option-chain storage, additional option strategies, richer paper-trade lifecycle
+tracking, and genuine historical options backtests remain for later phases. No
+OpenAI key is needed for any core feature.

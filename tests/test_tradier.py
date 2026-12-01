@@ -2,6 +2,7 @@ from datetime import date, datetime, timezone
 
 import pandas as pd
 
+from optionseli.data_quality import eastern_display, parse_market_timestamp, timestamp_freshness, validate_option_chain
 from optionseli.tradier import TradierClient, chain_data_is_stale
 
 
@@ -72,3 +73,37 @@ def test_chain_freshness_fails_closed_and_accepts_recent_quotes():
     stale = pd.DataFrame({"quote_timestamp": ["2026-11-25T13:00:00+00:00"]})
     assert not chain_data_is_stale(fresh, now)
     assert chain_data_is_stale(stale, now)
+    mostly_missing = pd.DataFrame({"quote_timestamp": ["2026-11-25T14:55:00+00:00", None, None]})
+    future = pd.DataFrame({"quote_timestamp": ["2026-11-25T15:10:01+00:00"]})
+    assert chain_data_is_stale(mostly_missing, now)
+    assert chain_data_is_stale(future, now)
+
+
+def test_timestamp_normalization_accepts_mixed_iso8601_formats():
+    exact_failure = parse_market_timestamp("2026-12-01T15:38:49.799000+00:00")
+    assert exact_failure is not None
+    assert exact_failure.isoformat() == "2026-12-01T15:38:49.799000+00:00"
+    assert parse_market_timestamp("2026-12-01T15:38:49Z") == pd.Timestamp("2026-12-01T15:38:49+00:00")
+    assert parse_market_timestamp("2026-12-01T10:38:49-05:00") == pd.Timestamp("2026-12-01T15:38:49+00:00")
+    assert parse_market_timestamp("not-a-timestamp") is None
+    assert eastern_display(exact_failure).endswith("EST")
+    assert timestamp_freshness("2026-12-01T15:38:49.799000+00:00", datetime(2026, 12, 1, 15, 40, tzinfo=timezone.utc)) == "Current"
+    assert timestamp_freshness("2026-12-01T13:00:00Z", datetime(2026, 12, 1, 15, 40, tzinfo=timezone.utc)) == "Stale"
+
+
+def test_chain_validation_rejects_inconsistent_contracts_without_crashing():
+    expiration = date(2026, 12, 18)
+    rows = [
+        {"option_type": "put", "expiration_date": "2026-12-18", "strike": 600, "bid": 1.1, "ask": 1.2,
+         "open_interest": 300, "volume": 10, "bid_date": "2026-12-01T15:38:49.799000+00:00",
+         "greeks": {"delta": -0.12, "updated_at": "2026-12-01T15:00:00Z"}},
+        {"option_type": "put", "expiration_date": "2026-12-18", "strike": 595, "bid": 1.3, "ask": 1.0,
+         "open_interest": 100, "greeks": {"delta": -0.05}},
+        {"option_type": "call", "expiration_date": "2026-12-19", "strike": 620, "bid": .5, "ask": .6,
+         "open_interest": 100, "greeks": {"delta": .1}},
+    ]
+    result = validate_option_chain(rows, "SPY", expiration)
+    assert len(result.frame) == 1
+    assert result.rejected_rows == 2
+    assert result.frame.iloc[0]["quote_timestamp"] == "2026-12-01T15:38:49.799000+00:00"
+    assert result.frame.iloc[0]["greeks_timestamp"] == "2026-12-01T15:00:00+00:00"

@@ -195,8 +195,11 @@ def assess_market_regime(
 def choose_strategy(signal: SignalAssessment, regime: MarketRegime) -> StrategyDecision:
     if signal.stale or regime.stale:
         return StrategyDecision("No Trade", None, ("Price or regime data is stale.",))
-    if signal.classification == "Bullish" and regime.classification in {"Bullish", "Neutral"}:
+    reversal_risk = getattr(signal, "reversal_risk", "Normal")
+    if "High" in reversal_risk:
+        return StrategyDecision("No Trade", None, (f"Directional evidence has {reversal_risk.lower()}.", "Wait for reversal risk to normalize or require unusually strong strike placement and liquidity."))
+    if signal.classification in {"Bullish", "Strongly Bullish"} and regime.classification in {"Bullish", "Neutral"}:
         return StrategyDecision("Put credit spread", "put_credit", ("Underlying evidence is bullish.", f"Market regime is {regime.classification.lower()}."))
-    if signal.classification == "Bearish" and regime.classification in {"Bearish", "Neutral"}:
+    if signal.classification in {"Bearish", "Strongly Bearish"} and regime.classification in {"Bearish", "Neutral"}:
         return StrategyDecision("Call credit spread", "call_credit", ("Underlying evidence is bearish.", f"Market regime is {regime.classification.lower()}."))
     return StrategyDecision("No Trade", None, (f"Underlying signal is {signal.classification.lower()} while the market regime is {regime.classification.lower()}.", "Directional evidence conflicts or is too weak."))

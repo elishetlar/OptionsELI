@@ -12,6 +12,9 @@ class DataMeta:
     is_delayed: bool = False
     note: str = ""
     observed_at: str = ""
+    quote_at: str = ""
+    chain_observed_at: str = ""
+    greeks_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -45,3 +48,14 @@ class SpreadCandidate:
     technical_distance_atr: float | None = None
     technical_level: str = ""
     estimated_otm_probability: float | None = None
+    underlying_price: float | None = None
+    short_distance: float | None = None
+    short_distance_percent: float | None = None
+    short_distance_atr: float | None = None
+    option_volume: int = 0
+    implied_volatility: float | None = None
+    quote_timestamp: str = ""
+    greeks_timestamp: str = ""
+    freshness: str = "Unavailable"
+    conservative_max_profit: float = 0.0
+    conservative_max_loss: float = 0.0

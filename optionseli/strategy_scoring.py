@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from .data_quality import eastern_display, parse_market_timestamp, timestamp_freshness
 from .models import SpreadCandidate
 from .signals import MarketRegime, SignalAssessment
 
@@ -16,6 +17,9 @@ def score_candidate_with_context(
     directional = signal.bullish_score if candidate.strategy == "put_credit" else signal.bearish_score
     regime_direction = regime.bullish_score if candidate.strategy == "put_credit" else regime.bearish_score
     trend = min(30.0, directional * 0.30)
+    reversal_risk = getattr(signal, "reversal_risk", "Normal")
+    if "High" in reversal_risk:
+        trend = max(0.0, trend - 10.0)
     regime_points = min(15.0, regime_direction * 0.15)
     liquidity = min(20.0, candidate.open_interest / 100.0) + max(0.0, 5.0 - candidate.bid_ask_width * 5)
     liquidity = min(25.0, liquidity)
@@ -59,7 +63,10 @@ def score_candidate_with_context(
         "Bid-ask liquidity can deteriorate and actual fills may be worse than both estimates",
         "Correlated positions can concentrate portfolio losses",
         f"A move through nearby {level_name} would weaken the technical premise",
+        f"Directional reversal assessment: {reversal_risk}",
     )
+    quote_at = parse_market_timestamp(candidate.quote_timestamp)
+    freshness = f"{timestamp_freshness(quote_at)} · {eastern_display(quote_at)}" if quote_at is not None else "Unavailable"
     invalidation = (
         f"Reassess if the underlying closes through observed {level_name} near {float(level):.2f}, "
         f"the {direction_word} signal loses alignment, volatility changes sharply, or quotes become stale/illiquid."
@@ -69,5 +76,5 @@ def score_candidate_with_context(
     return replace(
         candidate, score=score, score_details=details, reasons=reasons, risks=risks,
         invalidation=invalidation, technical_distance=distance,
-        technical_distance_atr=distance_atr, technical_level=level_name,
+        technical_distance_atr=distance_atr, technical_level=level_name, freshness=freshness,
     )
